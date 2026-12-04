@@ -120,3 +120,34 @@ data:
 	require.NoError(t, err)
 	assert.Len(t, events, 1)
 }
+
+func TestDecodeLineEndings(t *testing.T) {
+	expected := []Event{
+		{Event: "message", Id: "1", Data: "first\nline"},
+		{Event: "update", Data: "second"},
+	}
+	for name, input := range map[string]string{
+		"LF":    "id: 1\ndata: first\ndata: line\n\nevent: update\ndata: second\n\n",
+		"CRLF":  "id: 1\r\ndata: first\r\ndata: line\r\n\r\nevent: update\r\ndata: second\r\n\r\n",
+		"CR":    "id: 1\rdata: first\rdata: line\r\revent: update\rdata: second\r\r",
+		"mixed": "id: 1\r\ndata: first\rdata: line\n\r\nevent: update\ndata: second\r\n\n",
+		"BOM":   "\xEF\xBB\xBFid: 1\ndata: first\ndata: line\n\nevent: update\ndata: second\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			events, err := Decode(bytes.NewBufferString(input))
+			require.NoError(t, err)
+			assert.Equal(t, expected, events)
+		})
+	}
+}
+
+func TestDecodeRetry(t *testing.T) {
+	events, err := Decode(bytes.NewBufferString(
+		"id: 7\nretry: 1500\ndata: a\n\nretry: 15x\ndata: b\n\n",
+	))
+	require.NoError(t, err)
+	assert.Equal(t, []Event{
+		{Event: "message", Id: "7", Retry: 1500, Data: "a"},
+		{Event: "message", Data: "b"},
+	}, events)
+}

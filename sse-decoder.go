@@ -7,6 +7,7 @@ package sse
 import (
 	"bytes"
 	"io"
+	"strconv"
 )
 
 type decoder struct {
@@ -42,12 +43,16 @@ func (d *decoder) decode(r io.Reader) ([]Event, error) {
 		return nil, err
 	}
 
-	var currentEvent Event
-	dataBuffer := new(bytes.Buffer)
-	// TODO (and unit tests)
+	// A leading U+FEFF BYTE ORDER MARK is ignored.
+	buf = bytes.TrimPrefix(buf, []byte("\xEF\xBB\xBF"))
 	// Lines must be separated by either a U+000D CARRIAGE RETURN U+000A LINE FEED (CRLF) character pair,
 	// a single U+000A LINE FEED (LF) character,
 	// or a single U+000D CARRIAGE RETURN (CR) character.
+	buf = bytes.ReplaceAll(buf, []byte("\r\n"), []byte("\n"))
+	buf = bytes.ReplaceAll(buf, []byte("\r"), []byte("\n"))
+
+	var currentEvent Event
+	dataBuffer := new(bytes.Buffer)
 	for line := range bytes.SplitSeq(buf, []byte{'\n'}) {
 		if len(line) == 0 {
 			// If the line is empty (a blank line). Dispatch the event.
@@ -94,7 +99,9 @@ func (d *decoder) decode(r io.Reader) ([]Event, error) {
 			// then interpret the field value as an integer in base ten, and set the event stream's
 			// reconnection time to that integer.
 			// Otherwise, ignore the field.
-			currentEvent.Id = string(value)
+			if retry, err := strconv.ParseUint(string(value), 10, 0); err == nil {
+				currentEvent.Retry = uint(retry)
+			}
 		case "data":
 			// Append the field value to the data buffer,
 			dataBuffer.Write(value)
