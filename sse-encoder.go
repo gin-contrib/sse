@@ -6,13 +6,18 @@ package sse
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/bits"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"unsafe"
 )
 
 // Server-Sent Events
@@ -70,18 +75,16 @@ func writeData(w stringWriter, data any) error {
 
 	switch data := data.(type) {
 	case string:
-		if strings.IndexByte(data, '\n') < 0 && strings.IndexByte(data, '\r') < 0 {
-			_, _ = w.WriteString(data)
-		} else {
-			writeEscaped(w, data, "\ndata:")
-		}
+		writeEscaped(w, data, "\ndata:")
 		_, _ = w.WriteString("\n\n")
 		return nil
 	case []byte:
 		if bytes.IndexByte(data, '\n') < 0 && bytes.IndexByte(data, '\r') < 0 {
 			_, _ = w.Write(data)
 		} else {
-			writeEscaped(w, data, "\ndata:")
+			// No copy: writeEscaped only reads the string and never hands
+			// any part of it to w.
+			writeEscaped(w, unsafe.String(unsafe.SliceData(data), len(data)), "\ndata:")
 		}
 		_, _ = w.WriteString("\n\n")
 		return nil
@@ -124,49 +127,90 @@ func kindOfData(data any) reflect.Kind {
 	return valueType
 }
 
-// writeEscaped writes s with each LF replaced by newline and each CR by a
-// literal \r. It does not allocate if w implements io.StringWriter natively.
-func writeEscaped[T string | []byte](w stringWriter, s T, newline string) {
-	// stringWrapper copies every string it is given: build the whole value
-	// once instead of paying one allocation per line.
-	_, wrapped := w.(stringWrapper)
-	var buf []byte
+const (
+	lows        = 0x0101010101010101
+	highs       = 0x8080808080808080
+	cleanWords  = 4       // words without a break before switching to IndexByte
+	maxPooledSz = 1 << 16 // larger buffers are left to the GC
+)
 
-	start := 0
-	for i := 0; i < len(s); i++ {
-		var repl string
-		switch s[i] {
-		case '\n':
-			repl = newline
-		case '\r':
-			repl = `\r`
-		default:
-			continue
-		}
-		if wrapped {
-			if buf == nil {
-				buf = make([]byte, 0, len(s)+len(s)/4+len(newline))
-			}
-			buf = append(append(buf, s[start:i]...), repl...)
-		} else {
-			writeSegment(w, s[start:i])
-			_, _ = w.WriteString(repl)
-		}
-		start = i + 1
-	}
+var escapePool = sync.Pool{New: func() any { return new([]byte) }}
 
-	if buf != nil {
-		_, _ = w.Write(append(buf, s[start:]...))
-		return
-	}
-	writeSegment(w, s[start:])
+// breakMask sets the high bit of the first byte of x that is LF or CR (bytes
+// above it may be flagged too). It returns 0 if there is none.
+func breakMask(x uint64) uint64 {
+	lf, cr := x^(lows*'\n'), x^(lows*'\r')
+	return ((lf - lows) &^ lf & highs) | ((cr - lows) &^ cr & highs)
 }
 
-func writeSegment[T string | []byte](w stringWriter, s T) {
-	switch v := any(s).(type) {
-	case string:
-		_, _ = w.WriteString(v)
-	case []byte:
-		_, _ = w.Write(v)
+func load64(s string) uint64 {
+	_ = s[7]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
+// writeEscaped writes s with each LF replaced by newline and each CR by a
+// literal \r. A value that needs escaping is built in a pooled buffer and
+// written with a single call. No part of s itself is passed to w in that case.
+func writeEscaped(w stringWriter, s, newline string) {
+	if strings.IndexByte(s, '\n') < 0 && strings.IndexByte(s, '\r') < 0 {
+		_, _ = w.WriteString(s)
+		return
+	}
+
+	bp := escapePool.Get().(*[]byte)
+	buf := slices.Grow((*bp)[:0], len(s)+len(s)/4)
+
+	i, clean := 0, 0
+	for i+8 <= len(s) {
+		x := load64(s[i:])
+		// Always store 8 bytes, then keep only those before the break.
+		buf = binary.LittleEndian.AppendUint64(buf, x)
+		m := breakMask(x)
+		if m == 0 {
+			i += 8
+			if clean++; clean == cleanWords {
+				// Long line: copy the rest of it in bulk.
+				rest := s[i:]
+				if lf := strings.IndexByte(rest, '\n'); lf >= 0 {
+					rest = rest[:lf]
+				}
+				// Bounded so that many CRs in a long line stay linear.
+				rest = rest[:min(len(rest), 256)]
+				if cr := strings.IndexByte(rest, '\r'); cr >= 0 {
+					rest = rest[:cr]
+				}
+				buf = append(buf, rest...)
+				i += len(rest)
+				clean = 0
+			}
+			continue
+		}
+		n := bits.TrailingZeros64(m) / 8
+		buf = buf[:len(buf)-8+n]
+		i += n
+		if s[i] == '\n' {
+			buf = append(buf, newline...)
+		} else {
+			buf = append(buf, '\\', 'r')
+		}
+		i++
+		clean = 0
+	}
+	for ; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '\n':
+			buf = append(buf, newline...)
+		case '\r':
+			buf = append(buf, '\\', 'r')
+		default:
+			buf = append(buf, c)
+		}
+	}
+	_, _ = w.Write(buf) // io.Writer must not retain buf
+
+	if cap(buf) <= maxPooledSz {
+		*bp = buf
+		escapePool.Put(bp)
 	}
 }

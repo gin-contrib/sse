@@ -14,6 +14,11 @@ func FuzzEncodeEscaping(f *testing.F) {
 	for _, s := range []string{"", "a", "\n", "\r", "\r\n", "\na\n", "a\r\nb", "é\n€"} {
 		f.Add(s)
 	}
+	// breaks around the 8-byte words and the long-line bulk copy
+	for _, n := range []int{7, 8, 9, 31, 32, 33, 300} {
+		a := strings.Repeat("a", n)
+		f.Add(a + "\n" + a + "\r" + a)
+	}
 	field := strings.NewReplacer("\n", "\\n", "\r", "\\r")
 	data := strings.NewReplacer("\n", "\ndata:", "\r", "\\r")
 
