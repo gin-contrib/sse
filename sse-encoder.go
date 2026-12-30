@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 )
 
 // Server-Sent Events
@@ -69,14 +70,18 @@ func writeData(w stringWriter, data any) error {
 
 	switch data := data.(type) {
 	case string:
-		writeEscaped(w, data, "\ndata:")
+		if strings.IndexByte(data, '\n') < 0 && strings.IndexByte(data, '\r') < 0 {
+			_, _ = w.WriteString(data)
+		} else {
+			writeEscaped(w, data, "\ndata:")
+		}
 		_, _ = w.WriteString("\n\n")
 		return nil
 	case []byte:
-		if bytes.IndexAny(data, "\n\r") < 0 {
+		if bytes.IndexByte(data, '\n') < 0 && bytes.IndexByte(data, '\r') < 0 {
 			_, _ = w.Write(data)
 		} else {
-			writeEscaped(w, string(data), "\ndata:")
+			writeEscaped(w, data, "\ndata:")
 		}
 		_, _ = w.WriteString("\n\n")
 		return nil
@@ -119,21 +124,49 @@ func kindOfData(data any) reflect.Kind {
 	return valueType
 }
 
-// writeEscaped writes s with each newline replaced by newline and each
-// carriage return by a literal \r, without allocating when s has neither.
-func writeEscaped(w stringWriter, s, newline string) {
+// writeEscaped writes s with each LF replaced by newline and each CR by a
+// literal \r. It does not allocate if w implements io.StringWriter natively.
+func writeEscaped[T string | []byte](w stringWriter, s T, newline string) {
+	// stringWrapper copies every string it is given: build the whole value
+	// once instead of paying one allocation per line.
+	_, wrapped := w.(stringWrapper)
+	var buf []byte
+
 	start := 0
 	for i := 0; i < len(s); i++ {
-		if s[i] != '\n' && s[i] != '\r' {
+		var repl string
+		switch s[i] {
+		case '\n':
+			repl = newline
+		case '\r':
+			repl = `\r`
+		default:
 			continue
 		}
-		_, _ = w.WriteString(s[start:i])
-		if s[i] == '\n' {
-			_, _ = w.WriteString(newline)
+		if wrapped {
+			if buf == nil {
+				buf = make([]byte, 0, len(s)+len(s)/4+len(newline))
+			}
+			buf = append(append(buf, s[start:i]...), repl...)
 		} else {
-			_, _ = w.WriteString(`\r`)
+			writeSegment(w, s[start:i])
+			_, _ = w.WriteString(repl)
 		}
 		start = i + 1
 	}
-	_, _ = w.WriteString(s[start:])
+
+	if buf != nil {
+		_, _ = w.Write(append(buf, s[start:]...))
+		return
+	}
+	writeSegment(w, s[start:])
+}
+
+func writeSegment[T string | []byte](w stringWriter, s T) {
+	switch v := any(s).(type) {
+	case string:
+		_, _ = w.WriteString(v)
+	case []byte:
+		_, _ = w.Write(v)
+	}
 }
