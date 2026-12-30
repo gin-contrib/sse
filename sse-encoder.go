@@ -5,13 +5,13 @@
 package sse
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"reflect"
 	"strconv"
-	"strings"
 )
 
 // Server-Sent Events
@@ -23,16 +23,6 @@ const ContentType = "text/event-stream;charset=utf-8"
 var (
 	contentType = []string{ContentType}
 	noCache     = []string{"no-cache"}
-)
-
-var fieldReplacer = strings.NewReplacer(
-	"\n", "\\n",
-	"\r", "\\r",
-)
-
-var dataReplacer = strings.NewReplacer(
-	"\n", "\ndata:",
-	"\r", "\\r",
 )
 
 type Event struct {
@@ -53,7 +43,7 @@ func Encode(writer io.Writer, event Event) error {
 func writeID(w stringWriter, id string) {
 	if len(id) > 0 {
 		_, _ = w.WriteString("id:")
-		_, _ = fieldReplacer.WriteString(w, id)
+		writeEscaped(w, id, `\n`)
 		_, _ = w.WriteString("\n")
 	}
 }
@@ -61,7 +51,7 @@ func writeID(w stringWriter, id string) {
 func writeEvent(w stringWriter, event string) {
 	if len(event) > 0 {
 		_, _ = w.WriteString("event:")
-		_, _ = fieldReplacer.WriteString(w, event)
+		writeEscaped(w, event, `\n`)
 		_, _ = w.WriteString("\n")
 	}
 }
@@ -77,9 +67,17 @@ func writeRetry(w stringWriter, retry uint) {
 func writeData(w stringWriter, data any) error {
 	_, _ = w.WriteString("data:")
 
-	bData, ok := data.([]byte)
-	if ok {
-		_, _ = dataReplacer.WriteString(w, string(bData))
+	switch data := data.(type) {
+	case string:
+		writeEscaped(w, data, "\ndata:")
+		_, _ = w.WriteString("\n\n")
+		return nil
+	case []byte:
+		if bytes.IndexAny(data, "\n\r") < 0 {
+			_, _ = w.Write(data)
+		} else {
+			writeEscaped(w, string(data), "\ndata:")
+		}
 		_, _ = w.WriteString("\n\n")
 		return nil
 	}
@@ -92,7 +90,7 @@ func writeData(w stringWriter, data any) error {
 		}
 		_, _ = w.WriteString("\n")
 	default:
-		_, _ = dataReplacer.WriteString(w, fmt.Sprint(data))
+		writeEscaped(w, fmt.Sprint(data), "\ndata:")
 		_, _ = w.WriteString("\n\n")
 	}
 	return nil
@@ -119,4 +117,23 @@ func kindOfData(data any) reflect.Kind {
 		valueType = value.Elem().Kind()
 	}
 	return valueType
+}
+
+// writeEscaped writes s with each newline replaced by newline and each
+// carriage return by a literal \r, without allocating when s has neither.
+func writeEscaped(w stringWriter, s, newline string) {
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\n' && s[i] != '\r' {
+			continue
+		}
+		_, _ = w.WriteString(s[start:i])
+		if s[i] == '\n' {
+			_, _ = w.WriteString(newline)
+		} else {
+			_, _ = w.WriteString(`\r`)
+		}
+		start = i + 1
+	}
+	_, _ = w.WriteString(s[start:])
 }
