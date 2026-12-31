@@ -40,54 +40,88 @@ type Event struct {
 
 func Encode(writer io.Writer, event Event) error {
 	w := checkWriter(writer)
-	writeID(w, event.Id)
-	writeEvent(w, event.Event)
-	writeRetry(w, event.Retry)
+	if err := writeID(w, event.Id); err != nil {
+		return err
+	}
+	if err := writeEvent(w, event.Event); err != nil {
+		return err
+	}
+	if err := writeRetry(w, event.Retry); err != nil {
+		return err
+	}
 	return writeData(w, event.Data)
 }
 
-func writeID(w stringWriter, id string) {
+func writeID(w stringWriter, id string) error {
 	if len(id) > 0 {
-		_, _ = w.WriteString("id:")
-		writeEscaped(w, id, `\n`)
-		_, _ = w.WriteString("\n")
+		if _, err := w.WriteString("id:"); err != nil {
+			return err
+		}
+		if err := writeEscaped(w, id, `\n`); err != nil {
+			return err
+		}
+		_, err := w.WriteString("\n")
+		return err
 	}
+	return nil
 }
 
-func writeEvent(w stringWriter, event string) {
+func writeEvent(w stringWriter, event string) error {
 	if len(event) > 0 {
-		_, _ = w.WriteString("event:")
-		writeEscaped(w, event, `\n`)
-		_, _ = w.WriteString("\n")
+		if _, err := w.WriteString("event:"); err != nil {
+			return err
+		}
+		if err := writeEscaped(w, event, `\n`); err != nil {
+			return err
+		}
+		_, err := w.WriteString("\n")
+		return err
 	}
+	return nil
 }
 
-func writeRetry(w stringWriter, retry uint) {
+func writeRetry(w stringWriter, retry uint) error {
 	if retry > 0 {
-		_, _ = w.WriteString("retry:")
-		_, _ = w.WriteString(strconv.FormatUint(uint64(retry), 10))
-		_, _ = w.WriteString("\n")
+		if _, err := w.WriteString("retry:"); err != nil {
+			return err
+		}
+		if _, err := w.WriteString(strconv.FormatUint(uint64(retry), 10)); err != nil {
+			return err
+		}
+		_, err := w.WriteString("\n")
+		return err
 	}
+	return nil
 }
 
 func writeData(w stringWriter, data any) error {
-	_, _ = w.WriteString("data:")
+	if _, err := w.WriteString("data:"); err != nil {
+		return err
+	}
 
 	switch data := data.(type) {
 	case string:
-		writeEscaped(w, data, "\ndata:")
-		_, _ = w.WriteString("\n\n")
-		return nil
+		if err := writeEscaped(w, data, "\ndata:"); err != nil {
+			return err
+		}
+		_, err := w.WriteString("\n\n")
+		return err
 	case []byte:
 		if bytes.IndexByte(data, '\n') < 0 && bytes.IndexByte(data, '\r') < 0 {
-			_, _ = w.Write(data)
-		} else {
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+		} else if err := writeEscaped(
+			w,
 			// No copy: writeEscaped only reads the string and never hands
 			// any part of it to w.
-			writeEscaped(w, unsafe.String(unsafe.SliceData(data), len(data)), "\ndata:")
+			unsafe.String(unsafe.SliceData(data), len(data)),
+			"\ndata:",
+		); err != nil {
+			return err
 		}
-		_, _ = w.WriteString("\n\n")
-		return nil
+		_, err := w.WriteString("\n\n")
+		return err
 	}
 
 	switch kindOfData(data) { //nolint:exhaustive // remaining kinds need no special encoding
@@ -96,12 +130,15 @@ func writeData(w stringWriter, data any) error {
 		if err != nil {
 			return err
 		}
-		_, _ = w.WriteString("\n")
+		_, err = w.WriteString("\n")
+		return err
 	default:
-		writeEscaped(w, fmt.Sprint(data), "\ndata:")
-		_, _ = w.WriteString("\n\n")
+		if err := writeEscaped(w, fmt.Sprint(data), "\ndata:"); err != nil {
+			return err
+		}
+		_, err := w.WriteString("\n\n")
+		return err
 	}
-	return nil
 }
 
 func (r Event) Render(w http.ResponseWriter) error {
@@ -152,10 +189,11 @@ func load64(s string) uint64 {
 // writeEscaped writes s with each LF replaced by newline and each CR by a
 // literal \r. A value that needs escaping is built in a pooled buffer and
 // written with a single call. No part of s itself is passed to w in that case.
-func writeEscaped(w stringWriter, s, newline string) {
+// It returns the first write error.
+func writeEscaped(w stringWriter, s, newline string) error {
 	if strings.IndexByte(s, '\n') < 0 && strings.IndexByte(s, '\r') < 0 {
-		_, _ = w.WriteString(s)
-		return
+		_, err := w.WriteString(s)
+		return err
 	}
 
 	bp := escapePool.Get().(*[]byte)
@@ -207,10 +245,11 @@ func writeEscaped(w stringWriter, s, newline string) {
 			buf = append(buf, c)
 		}
 	}
-	_, _ = w.Write(buf) // io.Writer must not retain buf
+	_, err := w.Write(buf) // io.Writer must not retain buf
 
 	if cap(buf) <= maxPooledSz {
 		*bp = buf
 		escapePool.Put(bp)
 	}
+	return err
 }
