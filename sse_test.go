@@ -439,3 +439,9 @@ func BenchmarkSimpleSSE(b *testing.B) {
 		buf.Reset()
 	}
 }
+
+func TestEncodeBytes(t *testing.T) {
+	w := new(bytes.Buffer)
+	require.NoError(t, Encode(w, Event{Data: []byte("raw\nbytes\rend")}))
+	assert.Equal(t, "data:raw\ndata:bytes\\rend\n\n", w.String())
+}
